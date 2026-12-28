@@ -29,7 +29,7 @@ This builds and runs the test project in a separate SDK container.
 ├── docker-compose.yml      # Server orchestration
 ├── docker-compose.test.yml # Test runner orchestration
 ├── .dockerignore
-├── FileRoot/               # Default shared file storage
+├── shared/                 # Default shared file storage
 ├── TestProject/            # Main ASP.NET Core Web API + SPA
 └── TestProject.Tests/      # xUnit tests
 ```
@@ -41,7 +41,7 @@ All application settings live in `TestProject/appsettings.json` under the `FileB
 ```json
 {
   "FileBrowser": {
-    "RootDirectory": "/app/FileRoot",
+    "RootDirectory": "/app/shared",
     "Port": 5001,
     "AllowExtensions": [],
     "DenyExtensions": [ "exe", "msi", "bat", "cmd", "sh", "dll", "so", "dylib", "com" ],
@@ -88,10 +88,6 @@ docker compose up -d --build
 ```
 
 If you want the data to persist on the host, update the volume mapping in `docker-compose.yml` so the host path maps to the container path you configured.
-
-### Why `AllowedIpRanges` may not block ngrok traffic
-
-ngrok shows the original browser IP in its dashboard, but the request that reaches the ASP.NET Core app comes from the ngrok agent running on your machine. `Connection.RemoteIpAddress` is therefore the ngrok agent's local address (usually `127.0.0.1`, `::1`, or the Docker gateway IP), not the browser's public IP. To restrict by original client IP you would need to parse `X-Forwarded-For` headers, which is not implemented in this project.
 
 ## Security notes
 
