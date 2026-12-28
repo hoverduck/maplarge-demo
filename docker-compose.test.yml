@@ -1,0 +1,10 @@
+services:
+  dotnet-test:
+    build:
+      context: .
+      dockerfile: Dockerfile.sdk
+    container_name: maplarge-dotnet-test
+    working_dir: /project
+    volumes:
+      - .:/project
+    command: dotnet test TestProject.Tests/TestProject.Tests.csproj

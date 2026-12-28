@@ -1,0 +1,12 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0
+
+RUN groupadd --gid 1000 dotnetuser && \
+    useradd --uid 1000 --gid dotnetuser --shell /bin/bash --create-home dotnetuser && \
+    mkdir -p /home/dotnetuser/.dotnet /home/dotnetuser/.nuget/packages /home/dotnetuser/.local/share/NuGet && \
+    chown -R dotnetuser:dotnetuser /home/dotnetuser
+
+USER dotnetuser:dotnetuser
+ENV HOME=/home/dotnetuser
+ENV DOTNET_CLI_HOME=/home/dotnetuser
+ENV NUGET_PACKAGES=/home/dotnetuser/.nuget/packages
+WORKDIR /project

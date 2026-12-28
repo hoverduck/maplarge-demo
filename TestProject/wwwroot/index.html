@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>File Browser</title>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 20px; }
+        header, .toolbar, .stats { margin-bottom: 12px; }
+        .toolbar > * { margin-bottom: 8px; }
+        .breadcrumb a { margin-right: 4px; text-decoration: none; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border: 1px solid #ccc; padding: 6px; text-align: left; }
+        th { background: #f0f0f0; }
+        .folder { color: #0066cc; cursor: pointer; }
+        .folder:hover { text-decoration: underline; }
+        .actions button { margin-right: 4px; }
+        .modal-backdrop {
+            position: fixed; inset: 0; background: rgba(0,0,0,0.4);
+            display: none; align-items: center; justify-content: center;
+        }
+        .modal-backdrop.open { display: flex; }
+        .modal {
+            background: white; padding: 20px; border-radius: 4px;
+            min-width: 400px; max-width: 90vw; max-height: 90vh;
+            display: flex; flex-direction: column;
+        }
+        .modal-header { margin-bottom: 12px; }
+        .modal-body { flex: 1; overflow-y: auto; margin-bottom: 12px; }
+        .modal-body ul { list-style: none; padding: 0; margin: 0; }
+        .modal-body li { padding: 6px; border-bottom: 1px solid #eee; }
+        .modal-body li.conflict { background: #fff3cd; }
+        .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+        .error { color: #c00; margin-top: 8px; }
+        .hint { color: #666; font-size: 0.9em; margin-bottom: 8px; }
+        .file-list { margin: 12px 0; }
+        .file-item { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; }
+        .file-status { font-size: 0.85em; color: #666; }
+        .file-status.conflict { color: #c00; font-weight: bold; }
+        .conflict-options { display: flex; gap: 8px; font-size: 0.85em; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>File Browser</h1>
+    </header>
+
+    <div class="toolbar">
+        <div class="breadcrumb" id="breadcrumb"></div>
+        <div>
+            <input type="text" id="searchInput" placeholder="Search Filenames..." />
+            <button id="searchBtn">Search</button>
+            <button id="clearSearchBtn">Clear</button>
+            <button id="newFolderBtn">New Folder</button>
+            <button id="deleteCurrentFolderBtn">Delete Current Folder</button>
+            <button id="openUploadBtn">Upload</button>
+        </div>
+    </div>
+
+    <div class="stats" id="stats"></div>
+
+    <table id="fileTable">
+        <thead>
+            <tr>
+                <th>Name</th>
+                <th>Size</th>
+                <th>Modified</th>
+                <th>Actions</th>
+            </tr>
+        </thead>
+        <tbody id="fileList"></tbody>
+    </table>
+
+    <div class="error" id="error"></div>
+
+    <!-- Move/Copy directory picker modal -->
+    <div class="modal-backdrop" id="modal">
+        <div class="modal">
+            <div class="modal-header">
+                <h3 id="modalTitle">Select Destination</h3>
+                <div class="breadcrumb" id="modalBreadcrumb"></div>
+            </div>
+            <div class="modal-body">
+                <ul id="modalFolderList"></ul>
+            </div>
+            <div class="modal-actions">
+                <button id="modalSelect">Select this folder</button>
+                <button id="modalCancel">Cancel</button>
+            </div>
+            <div class="error" id="modalError"></div>
+        </div>
+    </div>
+
+    <!-- Upload modal -->
+    <div class="modal-backdrop" id="uploadModal">
+        <div class="modal">
+            <div class="modal-header">
+                <h3>Upload Files</h3>
+                <div class="hint" id="uploadLimitsHint"></div>
+            </div>
+            <div class="modal-body">
+                <input type="file" id="uploadInput" multiple />
+                <div class="error" id="uploadModalError"></div>
+                <div class="file-list" id="uploadFileList"></div>
+            </div>
+            <div class="modal-actions">
+                <button id="uploadModalUpload" disabled>Upload</button>
+                <button id="uploadModalCancel">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const state = {
+            currentPath: '',
+            entries: [],
+            mode: 'browse', // 'browse' | 'search'
+            currentDirectorySize: 0
+        };
+
+        const appConfig = {
+            maxUploadFileCount: 5,
+            denyExtensions: ['exe', 'msi', 'bat', 'cmd', 'sh', 'dll', 'so', 'dylib', 'com'],
+            maxUploadFileSizeBytes: 100 * 1024 * 1024,
+            loaded: false
+        };
+
+        let modalState = {
+            currentPath: '',
+            resolve: null,
+            reject: null
+        };
+
+        let pendingUploadFiles = [];
+
+        function setUploadAction(item, action) {
+            item.action = action;
+            if (action === 'rename') {
+                item.targetName = generateUniqueName(item.file.name);
+            } else if (action === 'overwrite') {
+                item.targetName = item.file.name;
+            } else {
+                item.targetName = item.file.name;
+            }
+            updateUploadFileList();
+            uploadModalUpload.disabled = !pendingUploadFiles.some(i => !i.error && i.action !== 'ignore');
+        }
+
+        const breadcrumbEl = document.getElementById('breadcrumb');
+        const fileListEl = document.getElementById('fileList');
+        const statsEl = document.getElementById('stats');
+        const errorEl = document.getElementById('error');
+        const searchInput = document.getElementById('searchInput');
+        const deleteCurrentFolderBtn = document.getElementById('deleteCurrentFolderBtn');
+
+        const uploadModal = document.getElementById('uploadModal');
+        const uploadInput = document.getElementById('uploadInput');
+        const uploadModalUpload = document.getElementById('uploadModalUpload');
+        const uploadModalCancel = document.getElementById('uploadModalCancel');
+        const uploadFileList = document.getElementById('uploadFileList');
+        const uploadModalError = document.getElementById('uploadModalError');
+        const uploadLimitsHint = document.getElementById('uploadLimitsHint');
+
+        function api(path) {
+            return `/api/files/${path}`;
+        }
+
+        function setError(msg) {
+            errorEl.textContent = msg || '';
+        }
+
+        function setUploadModalError(msg) {
+            uploadModalError.textContent = msg || '';
+        }
+
+        async function loadConfig() {
+            try {
+                const res = await fetch(api('config'));
+                if (res.ok) {
+                    const data = await res.json();
+                    if (typeof data.maxUploadFileCount === 'number') appConfig.maxUploadFileCount = data.maxUploadFileCount;
+                    if (Array.isArray(data.denyExtensions)) appConfig.denyExtensions = data.denyExtensions.map(e => e.toLowerCase());
+                    if (typeof data.maxUploadFileSizeBytes === 'number') appConfig.maxUploadFileSizeBytes = data.maxUploadFileSizeBytes;
+                    appConfig.loaded = true;
+                }
+            } catch {
+                // Use defaults already set above.
+            }
+        }
+
+        function formatSize(bytes) {
+            if (bytes === 0) return '0 B';
+            const units = ['B', 'KB', 'MB', 'GB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(1024));
+            return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
+        }
+
+        function formatDate(iso) {
+            return iso ? new Date(iso).toLocaleString() : '';
+        }
+
+        function renderBreadcrumb(path, element = breadcrumbEl, prefix = '#/browse') {
+            const parts = path ? path.split('/') : [];
+            let html = `<a href="${prefix}">root</a>`;
+            let acc = '';
+            for (const part of parts) {
+                acc = acc ? `${acc}/${part}` : part;
+                html += ` / <a href="${prefix}/${encodeURIComponent(acc)}">${escapeHtml(part)}</a>`;
+            }
+            element.innerHTML = html;
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function renderStats(data, isSearch) {
+            const label = isSearch ? 'Search results' : 'Current directory';
+            let text = `${label}: ${data.fileCount} files, ${data.folderCount} folders, total size ${formatSize(data.totalSize)}`;
+            if (!isSearch && typeof data.directorySize === 'number') {
+                text += `, recursive directory size ${formatSize(data.directorySize)}`;
+                state.currentDirectorySize = data.directorySize;
+            } else {
+                state.currentDirectorySize = data.totalSize || 0;
+            }
+            statsEl.textContent = text;
+        }
+
+        const emptyFolderCache = new Map();
+
+        function getExtension(fileName) {
+            const idx = fileName.lastIndexOf('.');
+            return idx > 0 ? fileName.substring(idx + 1).toLowerCase() : '';
+        }
+
+        function getIconForEntry(entry) {
+            if (entry.isDirectory) return '📁';
+            const ext = getExtension(entry.name);
+            if (ext === 'txt' || ext === 'md') return '📝';
+            if (['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico'].includes(ext)) return '🖼️';
+            if (['mp3', 'wav', 'ogg', 'flac', 'aac'].includes(ext)) return '🎵';
+            if (['mp4', 'mov', 'avi', 'mkv', 'webm'].includes(ext)) return '🎬';
+            if (ext === 'pdf') return '📑';
+            if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(ext)) return '📦';
+            if (['cs', 'js', 'ts', 'html', 'htm', 'css', 'json', 'xml', 'sql', 'py', 'java'].includes(ext)) return '💻';
+            return '📄';
+        }
+
+        async function isEmptyDirectory(path) {
+            if (emptyFolderCache.has(path)) {
+                return emptyFolderCache.get(path);
+            }
+            try {
+                const res = await fetch(api(`browse?path=${encodeURIComponent(path)}`));
+                if (!res.ok) {
+                    emptyFolderCache.set(path, false);
+                    return false;
+                }
+                const data = await res.json();
+                const empty = !(data.entries && data.entries.length > 0);
+                emptyFolderCache.set(path, empty);
+                return empty;
+            } catch {
+                emptyFolderCache.set(path, false);
+                return false;
+            }
+        }
+
+        async function renderEntries(entries, isSearch) {
+            fileListEl.innerHTML = '';
+            if (isSearch) {
+                renderBreadcrumb('');
+                breadcrumbEl.innerHTML = `<a href="#/browse">root</a> / search results`;
+            }
+
+            const emptyChecks = [];
+            for (const entry of entries) {
+                if (entry.isDirectory) {
+                    emptyChecks.push(isEmptyDirectory(entry.path).then(empty => ({ entry, empty })));
+                }
+            }
+            const emptyMap = new Map();
+            await Promise.all(emptyChecks).then(results => {
+                for (const { entry, empty } of results) {
+                    emptyMap.set(entry.path, empty);
+                }
+            });
+
+            for (const entry of entries) {
+                const tr = document.createElement('tr');
+                const nameCell = document.createElement('td');
+                const icon = document.createElement('span');
+                icon.textContent = getIconForEntry(entry);
+                icon.style.marginRight = '6px';
+                nameCell.appendChild(icon);
+
+                const link = document.createElement('a');
+                link.textContent = entry.name;
+                if (entry.isDirectory) {
+                    link.href = `#/browse/${encodeURIComponent(entry.path)}`;
+                } else {
+                    link.href = api(`view?path=${encodeURIComponent(entry.path)}`);
+                }
+                link.target = '_blank';
+                link.rel = 'noopener';
+                nameCell.appendChild(link);
+
+                const actions = document.createElement('td');
+                actions.className = 'actions';
+
+                const downloadBtn = document.createElement('button');
+                downloadBtn.textContent = entry.isDirectory ? 'Download Zip' : 'Download';
+                downloadBtn.onclick = entry.isDirectory
+                    ? () => downloadZip(entry.path)
+                    : () => downloadFile(entry.path);
+                actions.appendChild(downloadBtn);
+
+                const moveBtn = document.createElement('button');
+                moveBtn.textContent = 'Move';
+                moveBtn.onclick = () => moveOrCopy('Move', entry.path, 'move');
+                actions.appendChild(moveBtn);
+
+                const copyBtn = document.createElement('button');
+                copyBtn.textContent = 'Copy';
+                copyBtn.onclick = () => moveOrCopy('Copy', entry.path, 'copy');
+                actions.appendChild(copyBtn);
+
+                const deleteBtn = document.createElement('button');
+                deleteBtn.textContent = 'Delete';
+                if (entry.isDirectory) {
+                    const empty = emptyMap.get(entry.path) === true;
+                    deleteBtn.disabled = !empty;
+                    deleteBtn.title = empty ? '' : 'Folder is not empty';
+                }
+                deleteBtn.onclick = () => deleteEntry(entry.path, entry.isDirectory);
+                actions.appendChild(deleteBtn);
+
+                const sizeCell = document.createElement('td');
+                if (entry.isDirectory) {
+                    sizeCell.textContent = formatSize(entry.directorySize || 0);
+                } else {
+                    sizeCell.textContent = formatSize(entry.size);
+                }
+                tr.appendChild(nameCell);
+                tr.appendChild(sizeCell);
+                tr.appendChild(document.createElement('td')).textContent = formatDate(entry.modified);
+                tr.appendChild(actions);
+                fileListEl.appendChild(tr);
+            }
+        }
+
+        async function loadDirectory(path) {
+            setError('');
+            state.mode = 'browse';
+            state.currentPath = path || '';
+            searchInput.value = '';
+            renderBreadcrumb(state.currentPath);
+
+            try {
+                const res = await fetch(api(`browse?path=${encodeURIComponent(state.currentPath)}`));
+                if (!res.ok) throw new Error(await res.text());
+                const data = await res.json();
+                state.entries = data.entries || [];
+                await renderEntries(state.entries, false);
+                renderStats(data, false);
+                updateDeleteCurrentFolderButton();
+            } catch (err) {
+                setError(err.message);
+                updateDeleteCurrentFolderButton();
+            }
+        }
+
+        async function search(query) {
+            setError('');
+            state.mode = 'search';
+            if (!query) {
+                loadDirectory('');
+                return;
+            }
+
+            try {
+                const res = await fetch(api(`search?query=${encodeURIComponent(query)}`));
+                if (!res.ok) throw new Error(await res.text());
+                const data = await res.json();
+                state.entries = data.matches || [];
+                await renderEntries(state.entries, true);
+                renderStats(data, true);
+                updateDeleteCurrentFolderButton();
+            } catch (err) {
+                setError(err.message);
+                updateDeleteCurrentFolderButton();
+            }
+        }
+
+        function navigateTo(path) {
+            location.hash = `#/browse/${encodeURIComponent(path)}`;
+        }
+
+        function downloadFile(path) {
+            window.open(api(`download?path=${encodeURIComponent(path)}`), '_blank');
+        }
+
+        function downloadZip(path) {
+            window.open(api(`zip?path=${encodeURIComponent(path)}`), '_blank');
+        }
+
+        async function deleteEntry(path, isDirectory) {
+            if (!confirm(`Delete ${isDirectory ? 'folder' : 'file'} "${path}"?`)) return;
+            try {
+                const res = await fetch(api(`delete?path=${encodeURIComponent(path)}`), { method: 'DELETE' });
+                if (!res.ok) throw new Error(await res.text());
+                refresh();
+            } catch (err) {
+                setError(err.message);
+            }
+        }
+
+        function openUploadModal() {
+            pendingUploadFiles = [];
+            uploadInput.value = '';
+            uploadFileList.innerHTML = '';
+            setUploadModalError('');
+            uploadModalUpload.disabled = true;
+            uploadLimitsHint.textContent = `Select up to ${appConfig.maxUploadFileCount} files. ` +
+                `Max size per file: ${formatSize(appConfig.maxUploadFileSizeBytes)}. ` +
+                `Disallowed types: ${appConfig.denyExtensions.map(e => '.' + e).join(', ') || 'none'}.`;
+            uploadModal.classList.add('open');
+        }
+
+        function closeUploadModal() {
+            uploadModal.classList.remove('open');
+        }
+
+        function fileExists(name) {
+            return state.entries.some(e => !e.isDirectory && e.name.toLowerCase() === name.toLowerCase());
+        }
+
+        function generateUniqueName(originalName) {
+            const dotIndex = originalName.lastIndexOf('.');
+            const base = dotIndex > 0 ? originalName.substring(0, dotIndex) : originalName;
+            const ext = dotIndex > 0 ? originalName.substring(dotIndex) : '';
+            let counter = 2;
+            let candidate = `${base}-${counter}${ext}`;
+            while (fileExists(candidate)) {
+                counter++;
+                candidate = `${base}-${counter}${ext}`;
+            }
+            return candidate;
+        }
+
+
+
+        function createRadio(name, value, label, title, checked, onChange, showInfo = true) {
+            const id = `${name}-${value}-${Math.random().toString(36).substring(2, 8)}`;
+            const wrapper = document.createElement('span');
+            wrapper.style.marginRight = '10px';
+
+            const labelEl = document.createElement('label');
+            labelEl.htmlFor = id;
+            labelEl.style.cursor = 'pointer';
+            labelEl.title = title;
+
+            const radio = document.createElement('input');
+            radio.type = 'radio';
+            radio.name = name;
+            radio.id = id;
+            radio.value = value;
+            radio.checked = checked;
+            radio.onchange = onChange;
+
+            labelEl.appendChild(radio);
+            labelEl.appendChild(document.createTextNode(' ' + label));
+            wrapper.appendChild(labelEl);
+
+            if (showInfo) {
+                const info = document.createElement('span');
+                info.textContent = '🛈';
+                info.style.marginLeft = '2px';
+                info.style.cursor = 'help';
+                info.title = title;
+                wrapper.appendChild(info);
+            }
+
+            return wrapper;
+        }
+
+        function updateUploadFileList() {
+            uploadFileList.innerHTML = '';
+            pendingUploadFiles.forEach((item, index) => {
+                const div = document.createElement('div');
+                div.className = 'file-item';
+                if (item.conflict || item.error) div.classList.add('conflict');
+
+                const nameSpan = document.createElement('span');
+                nameSpan.textContent = `${item.file.name} (${formatSize(item.file.size)})`;
+
+                const statusSpan = document.createElement('span');
+                statusSpan.className = 'file-status';
+
+                if (item.error) {
+                    statusSpan.classList.add('conflict');
+                    statusSpan.textContent = item.error;
+                } else if (item.conflict) {
+                    statusSpan.classList.add('conflict');
+                    const optionsDiv = document.createElement('div');
+                    optionsDiv.className = 'conflict-options';
+
+                    const renameTarget = generateUniqueName(item.file.name);
+                    optionsDiv.appendChild(createRadio(`conflict-${index}`, 'ignore', 'Ignore', 'This file will not be uploaded.', item.action === 'ignore', () => setUploadAction(item, 'ignore'), false));
+                    optionsDiv.appendChild(createRadio(`conflict-${index}`, 'overwrite', 'Overwrite', `Replace the existing file "${item.file.name}".`, item.action === 'overwrite', () => setUploadAction(item, 'overwrite'), false));
+                    optionsDiv.appendChild(createRadio(`conflict-${index}`, 'rename', 'Rename', `Upload as "${renameTarget}".`, item.action === 'rename', () => setUploadAction(item, 'rename'), true));
+
+                    statusSpan.textContent = 'conflict ';
+                    statusSpan.appendChild(optionsDiv);
+                } else {
+                    statusSpan.textContent = item.action === 'ignore' ? 'ignored' : 'ready';
+                }
+
+                div.appendChild(nameSpan);
+                div.appendChild(statusSpan);
+                uploadFileList.appendChild(div);
+            });
+        }
+
+        function handleFileSelection() {
+            const files = Array.from(uploadInput.files || []);
+            setUploadModalError('');
+
+            if (files.length === 0) {
+                pendingUploadFiles = [];
+                uploadFileList.innerHTML = '';
+                uploadModalUpload.disabled = true;
+                return;
+            }
+
+            let validCount = 0;
+            pendingUploadFiles = files.map((file) => {
+                const extensionError = (() => {
+                    const ext = getExtension(file.name);
+                    if (appConfig.denyExtensions.includes(ext)) {
+                        return `File type '.${ext}' is not allowed.`;
+                    }
+                    return null;
+                })();
+
+                const sizeError = (() => {
+                    if (file.size > appConfig.maxUploadFileSizeBytes) {
+                        return `Exceeds maximum size of ${formatSize(appConfig.maxUploadFileSizeBytes)}.`;
+                    }
+                    return null;
+                })();
+
+                let error = extensionError || sizeError;
+                if (!error) {
+                    validCount++;
+                    if (validCount > appConfig.maxUploadFileCount) {
+                        error = 'Maximum file count reached.';
+                    }
+                }
+
+                const conflict = !error && fileExists(file.name);
+                return {
+                    file,
+                    conflict,
+                    error,
+                    action: error ? 'ignore' : (conflict ? 'ignore' : 'upload'),
+                    targetName: file.name
+                };
+            });
+
+            updateUploadFileList();
+            uploadModalUpload.disabled = !pendingUploadFiles.some(i => !i.error && i.action !== 'ignore');
+        }
+
+        async function performUpload() {
+            if (pendingUploadFiles.length === 0) return;
+
+            const filesToUpload = pendingUploadFiles.filter(i => !i.error && i.action !== 'ignore');
+            if (filesToUpload.length === 0) {
+                closeUploadModal();
+                return;
+            }
+
+            uploadModalUpload.disabled = true;
+
+            const form = new FormData();
+            for (const item of filesToUpload) {
+                form.append('files', item.file, item.targetName);
+            }
+
+            try {
+                const res = await fetch(api(`upload?path=${encodeURIComponent(state.currentPath)}`), {
+                    method: 'POST',
+                    body: form
+                });
+                if (!res.ok) throw new Error(await res.text());
+                const data = await res.json();
+                closeUploadModal();
+                setError(`Uploaded ${data.count} file(s).`);
+                refresh();
+            } catch (err) {
+                setUploadModalError(err.message);
+                uploadModalUpload.disabled = false;
+            }
+        }
+
+        async function createFolder() {
+            const name = prompt('New folder name:');
+            if (!name) return;
+            const target = state.currentPath ? `${state.currentPath}/${name}` : name;
+            try {
+                const res = await fetch(api(`mkdir?path=${encodeURIComponent(target)}`), { method: 'POST' });
+                if (!res.ok) throw new Error(await res.text());
+                refresh();
+            } catch (err) {
+                setError(err.message);
+            }
+        }
+
+        function updateDeleteCurrentFolderButton() {
+            if (!state.currentPath) {
+                deleteCurrentFolderBtn.disabled = true;
+                deleteCurrentFolderBtn.title = 'Cannot delete root directory';
+                return;
+            }
+            const empty = state.entries.length === 0;
+            deleteCurrentFolderBtn.disabled = !empty;
+            deleteCurrentFolderBtn.title = empty ? '' : 'Folder is not empty';
+        }
+
+        async function deleteCurrentFolder() {
+            if (!state.currentPath) {
+                setError('Cannot delete root directory.');
+                return;
+            }
+            if (state.entries.length > 0) {
+                setError('Current folder is not empty.');
+                return;
+            }
+            if (!confirm(`Delete current folder "${state.currentPath}"?`)) return;
+            try {
+                const res = await fetch(api(`deletedir?path=${encodeURIComponent(state.currentPath)}`), { method: 'DELETE' });
+                if (!res.ok) throw new Error(await res.text());
+                const parentIdx = state.currentPath.lastIndexOf('/');
+                const parent = parentIdx >= 0 ? state.currentPath.substring(0, parentIdx) : '';
+                navigateTo(parent);
+            } catch (err) {
+                setError(err.message);
+            }
+        }
+
+        async function pickDirectory(startingPath) {
+            modalState.currentPath = startingPath || '';
+            modalState.resolve = null;
+            modalState.reject = null;
+
+            const modal = document.getElementById('modal');
+            const modalTitle = document.getElementById('modalTitle');
+            const modalBreadcrumb = document.getElementById('modalBreadcrumb');
+            const modalFolderList = document.getElementById('modalFolderList');
+            const modalError = document.getElementById('modalError');
+
+            function renderModalBreadcrumb(path) {
+                const parts = path ? path.split('/') : [];
+                let html = `<span>root</span>`;
+                let acc = '';
+                for (const part of parts) {
+                    acc = acc ? `${acc}/${part}` : part;
+                    html += ` / <span>${escapeHtml(part)}</span>`;
+                }
+                modalBreadcrumb.innerHTML = html;
+            }
+
+            modalTitle.textContent = 'Select destination folder';
+            modalError.textContent = '';
+            modal.classList.add('open');
+
+            function renderModal() {
+                renderModalBreadcrumb(modalState.currentPath);
+                modalFolderList.innerHTML = '';
+
+                const upItem = document.createElement('li');
+                upItem.textContent = '.. (up)';
+                upItem.onclick = () => {
+                    const idx = modalState.currentPath.lastIndexOf('/');
+                    modalState.currentPath = idx > 0 ? modalState.currentPath.substring(0, idx) : '';
+                    renderModal();
+                };
+                modalFolderList.appendChild(upItem);
+
+                loadModalFolders();
+            }
+
+            async function loadModalFolders() {
+                try {
+                    const res = await fetch(api(`browse?path=${encodeURIComponent(modalState.currentPath)}`));
+                    if (!res.ok) throw new Error(await res.text());
+                    const data = await res.json();
+                    const folders = (data.entries || []).filter(e => e.isDirectory);
+
+                    for (const folder of folders) {
+                        const li = document.createElement('li');
+                        li.textContent = `📁 ${escapeHtml(folder.name)}`;
+                        li.onclick = () => {
+                            modalState.currentPath = folder.path;
+                            renderModal();
+                        };
+                        modalFolderList.appendChild(li);
+                    }
+                } catch (err) {
+                    modalError.textContent = err.message;
+                }
+            }
+
+            renderModal();
+
+            return new Promise((resolve, reject) => {
+                modalState.resolve = resolve;
+                modalState.reject = reject;
+            });
+        }
+
+        async function moveOrCopy(title, sourcePath, action) {
+            try {
+                const destinationFolder = await pickDirectory(state.currentPath);
+                if (destinationFolder === null) return;
+                const fileName = sourcePath.substring(sourcePath.lastIndexOf('/') + 1);
+                const destination = destinationFolder ? `${destinationFolder}/${fileName}` : fileName;
+
+                const res = await fetch(api(action), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ source: sourcePath, destination })
+                });
+                if (!res.ok) throw new Error(await res.text());
+                refresh();
+            } catch (err) {
+                setError(err.message);
+            }
+        }
+
+        function closeModal(result) {
+            const modal = document.getElementById('modal');
+            const modalError = document.getElementById('modalError');
+            modal.classList.remove('open');
+            if (modalState.resolve) {
+                modalState.resolve(result);
+                modalState.resolve = null;
+                modalState.reject = null;
+            }
+        }
+
+        document.getElementById('modalCancel').onclick = () => closeModal(null);
+        document.getElementById('modalSelect').onclick = () => closeModal(modalState.currentPath);
+
+        function refresh() {
+            emptyFolderCache.clear();
+            if (state.mode === 'search' && searchInput.value) {
+                search(searchInput.value);
+            } else {
+                loadDirectory(state.currentPath);
+            }
+        }
+
+        function parseHash() {
+            const hash = location.hash;
+            if (hash.startsWith('#/browse/')) {
+                const path = decodeURIComponent(hash.substring(9));
+                loadDirectory(path);
+            } else if (hash === '#/browse') {
+                loadDirectory('');
+            } else if (hash.startsWith('#/search/')) {
+                const query = decodeURIComponent(hash.substring(9));
+                searchInput.value = query;
+                search(query);
+            } else {
+                loadDirectory('');
+            }
+        }
+
+        document.getElementById('searchBtn').onclick = () => {
+            const q = searchInput.value.trim();
+            if (q) location.hash = `#/search/${encodeURIComponent(q)}`;
+        };
+        document.getElementById('clearSearchBtn').onclick = () => {
+            searchInput.value = '';
+            location.hash = '#/browse';
+        };
+        document.getElementById('newFolderBtn').onclick = createFolder;
+        deleteCurrentFolderBtn.onclick = deleteCurrentFolder;
+        document.getElementById('openUploadBtn').onclick = openUploadModal;
+        uploadInput.addEventListener('change', handleFileSelection);
+        uploadModalUpload.onclick = performUpload;
+        uploadModalCancel.onclick = closeUploadModal;
+        searchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                const q = searchInput.value.trim();
+                if (q) location.hash = `#/search/${encodeURIComponent(q)}`;
+            }
+        });
+        window.addEventListener('hashchange', parseHash);
+
+        loadConfig().then(parseHash);
+    </script>
+</body>
+</html>

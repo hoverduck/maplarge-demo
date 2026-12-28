@@ -1,0 +1,14 @@
+services:
+  dotnet:
+    build:
+      context: .
+      dockerfile: Dockerfile.sdk
+    container_name: maplarge-dotnet-dev
+    working_dir: /app
+    stdin_open: true
+    tty: true
+    ports:
+      - "5001:5001"
+    volumes:
+      - .:/app
+    command: /bin/bash
